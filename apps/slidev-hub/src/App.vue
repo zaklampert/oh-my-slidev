@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import type { DeckView as ProjectRecord } from '@myslides/shared-types'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import type { DeckUploadedFile, DeckView as ProjectRecord } from '@myslides/shared-types'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+
+interface UploadAvailability {
+  writable: boolean
+  reason?: string
+}
 
 const projects = ref<ProjectRecord[]>([])
 const selectedId = ref('')
@@ -8,6 +13,8 @@ const loading = ref(false)
 const creating = ref(false)
 const importing = ref(false)
 const actingId = ref('')
+const uploading = ref(false)
+const deletingFileName = ref('')
 const createName = ref('')
 const importPath = ref('')
 const errorMessage = ref('')
@@ -15,7 +22,10 @@ const projectLogLines = ref<string[]>([])
 const projectLogPath = ref('')
 const hubLogLines = ref<string[]>([])
 const hubLogPath = ref('')
+const selectedProjectFiles = ref<DeckUploadedFile[]>([])
+const uploadAvailability = ref<UploadAvailability>({ writable: false })
 const logView = ref<'project' | 'hub'>('project')
+const fileInput = ref<HTMLInputElement | null>(null)
 
 let pollHandle: number | undefined
 let authPromptTriggered = false
@@ -24,10 +34,11 @@ const selectedProject = computed(() => projects.value.find(project => project.id
 const runningProjects = computed(() => projects.value.filter(project => project.isActive && project.runtime.status === 'running').length)
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData
   const response = await fetch(path, {
     ...init,
     headers: {
-      'Content-Type': 'application/json',
+      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
       ...(init?.headers ?? {}),
     },
   })
@@ -47,6 +58,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return await response.json() as T
+}
+
+async function loadFiles() {
+  if (!selectedProject.value) {
+    selectedProjectFiles.value = []
+    uploadAvailability.value = { writable: false }
+    return
+  }
+
+  try {
+    const payload = await request<{ files: DeckUploadedFile[], uploads: UploadAvailability }>(`/api/projects/${selectedProject.value.id}/files`)
+    selectedProjectFiles.value = payload.files
+    uploadAvailability.value = payload.uploads
+  }
+  catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : 'Failed to load files'
+  }
 }
 
 async function loadProjects() {
@@ -101,6 +129,7 @@ async function createProject() {
     createName.value = ''
     await loadProjects()
     await loadLogs()
+    await loadFiles()
     selectedId.value = payload.project.id
   }
   catch (error) {
@@ -125,6 +154,7 @@ async function importProject() {
     importPath.value = ''
     await loadProjects()
     await loadLogs()
+    await loadFiles()
     selectedId.value = payload.project.id
   }
   catch (error) {
@@ -145,6 +175,7 @@ async function startProject(id: string) {
     })
     await loadProjects()
     await loadLogs()
+    await loadFiles()
     selectedId.value = payload.project.id
   }
   catch (error) {
@@ -165,6 +196,7 @@ async function stopProject(id: string) {
     })
     await loadProjects()
     await loadLogs()
+    await loadFiles()
   }
   catch (error) {
     errorMessage.value = error instanceof Error ? error.message : 'Failed to stop project'
@@ -172,6 +204,58 @@ async function stopProject(id: string) {
   finally {
     actingId.value = ''
   }
+}
+
+async function uploadSelectedFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file || !selectedProject.value)
+    return
+
+  uploading.value = true
+  errorMessage.value = ''
+  try {
+    const formData = new FormData()
+    formData.set('file', file)
+    await request(`/api/projects/${selectedProject.value.id}/files/upload`, {
+      method: 'POST',
+      body: formData,
+    })
+    input.value = ''
+    await loadProjects()
+    await loadFiles()
+  }
+  catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : 'Failed to upload file'
+  }
+  finally {
+    uploading.value = false
+  }
+}
+
+async function deleteFile(fileName: string) {
+  if (!selectedProject.value)
+    return
+
+  deletingFileName.value = fileName
+  errorMessage.value = ''
+  try {
+    await request(`/api/projects/${selectedProject.value.id}/files/${encodeURIComponent(fileName)}`, {
+      method: 'DELETE',
+    })
+    await loadProjects()
+    await loadFiles()
+  }
+  catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : 'Failed to delete file'
+  }
+  finally {
+    deletingFileName.value = ''
+  }
+}
+
+function triggerUploadPicker() {
+  fileInput.value?.click()
 }
 
 function openUrl(url?: string) {
@@ -183,18 +267,33 @@ function formatDate(value: string) {
   return new Date(value).toLocaleString()
 }
 
+function formatBytes(value: number) {
+  if (value < 1024)
+    return `${value} B`
+  if (value < 1024 * 1024)
+    return `${(value / 1024).toFixed(1)} KB`
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`
+}
+
 onMounted(async () => {
   await loadProjects()
   await loadLogs()
+  await loadFiles()
   pollHandle = window.setInterval(() => {
     void loadProjects()
     void loadLogs()
+    void loadFiles()
   }, 10000)
 })
 
 onBeforeUnmount(() => {
   if (pollHandle)
     window.clearInterval(pollHandle)
+})
+
+watch(selectedId, () => {
+  void loadLogs()
+  void loadFiles()
 })
 </script>
 
@@ -366,6 +465,61 @@ onBeforeUnmount(() => {
             <button class="action subtle" :disabled="!selectedProject.runtime.overviewUrl" @click="openUrl(selectedProject.runtime.overviewUrl)">
               Open overview
             </button>
+          </div>
+        </article>
+
+        <article v-if="selectedProject" class="panel files-panel">
+          <div class="panel-topline">
+            <div>
+              <p class="eyebrow">Files</p>
+              <h2>Deck uploads</h2>
+            </div>
+            <p class="status-note">{{ selectedProjectFiles.length }} file{{ selectedProjectFiles.length === 1 ? '' : 's' }}</p>
+          </div>
+
+          <div class="files-toolbar">
+            <div>
+              <p class="summary-label">Storage</p>
+              <p class="files-note"><code>public/__myslides/uploads/</code> inside the deck workspace</p>
+            </div>
+            <div class="files-actions">
+              <input
+                ref="fileInput"
+                class="hidden-file-input"
+                type="file"
+                :disabled="!uploadAvailability.writable || uploading"
+                @change="uploadSelectedFile"
+              >
+              <button class="action solid" :disabled="!uploadAvailability.writable || uploading" @click="triggerUploadPicker">
+                {{ uploading ? 'Uploading…' : 'Upload file' }}
+              </button>
+            </div>
+          </div>
+
+          <p v-if="!uploadAvailability.writable" class="files-warning">
+            {{ uploadAvailability.reason || 'Uploads are disabled for this deck.' }}
+          </p>
+
+          <div v-if="selectedProjectFiles.length" class="file-list">
+            <article v-for="file in selectedProjectFiles" :key="file.name" class="file-row">
+              <div class="file-copy">
+                <strong>{{ file.name }}</strong>
+                <p>{{ file.publicPath }}</p>
+              </div>
+              <div class="file-meta">
+                <span>{{ file.mimeType }}</span>
+                <span>{{ formatBytes(file.sizeBytes) }}</span>
+                <span>{{ formatDate(file.modifiedAt) }}</span>
+              </div>
+              <button class="action minimal" :disabled="deletingFileName === file.name" @click="deleteFile(file.name)">
+                {{ deletingFileName === file.name ? 'Deleting…' : 'Delete' }}
+              </button>
+            </article>
+          </div>
+
+          <div v-else class="empty-state compact-empty">
+            <h3>No uploaded files</h3>
+            <p>Upload deck-local assets here. External links stay in slide markdown.</p>
           </div>
         </article>
 

@@ -3,6 +3,7 @@ import { createSlidevAgentRuntime } from '@myslides/slidev-agent-runtime'
 import type { SendMessageInput as RuntimeSendMessageInput } from '@myslides/slidev-agent-runtime'
 import type { ServerResponse } from 'node:http'
 import { agentDataRoot, slidevAgentSkillsRoot } from './config.js'
+import { logHub, logProject } from './logs.js'
 import type { RegistryController } from './registry.js'
 
 export interface SendMessageInput extends RuntimeSendMessageInput {}
@@ -32,6 +33,10 @@ export function createHubAgentController(registry: RegistryController): HubAgent
       }
     },
     onProjectTouched: projectId => registry.updateProjectTimestamp(projectId),
+    onLog: (projectId, message) => {
+      logProject(projectId, message)
+      logHub(`agent ${projectId}: ${message}`)
+    },
   })
 
   return {

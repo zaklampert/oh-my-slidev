@@ -252,6 +252,8 @@ button {
 .deck-meta,
 .deck-actions,
 .selected-actions,
+.files-toolbar,
+.files-actions,
 .log-toolbar,
 .toggle-group {
   display: flex;
@@ -315,11 +317,70 @@ button {
 }
 
 .selected-summary > div,
-.advanced-card {
+.advanced-card,
+.file-row {
   padding: 16px;
   border: 1px solid var(--line);
   border-radius: 20px;
   background: rgba(255, 255, 255, 0.62);
+}
+
+.files-panel {
+  display: grid;
+  gap: 16px;
+}
+
+.files-toolbar {
+  align-items: flex-end;
+}
+
+.files-note,
+.file-copy p,
+.files-warning {
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+
+.files-warning {
+  color: var(--danger);
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+.file-list {
+  display: grid;
+  gap: 12px;
+}
+
+.file-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 12px;
+  align-items: center;
+}
+
+.file-copy,
+.file-meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.file-copy strong,
+.file-copy p {
+  overflow-wrap: anywhere;
+}
+
+.file-meta {
+  justify-items: end;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.compact-empty {
+  min-height: 180px;
 }
 
 .advanced-panel {
@@ -407,8 +468,13 @@ button {
   }
 
   .selected-summary,
+  .file-row,
   .advanced-grid {
     grid-template-columns: 1fr;
+  }
+
+  .file-meta {
+    justify-items: start;
   }
 }
 

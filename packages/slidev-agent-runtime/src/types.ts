@@ -23,6 +23,7 @@ export interface AgentRuntimeConfig {
   skillsRoot: string
   resolveProject(projectId: string): Promise<AttachedProjectRef>
   onProjectTouched?(projectId: string): Promise<void>
+  onLog?(projectId: string, message: string): Promise<void> | void
 }
 
 export interface SendMessageInput {

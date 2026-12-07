@@ -30,6 +30,14 @@ export interface DeckView extends Deck {
   runtime: DeckRuntime
 }
 
+export interface DeckUploadedFile {
+  name: string
+  publicPath: string
+  sizeBytes: number
+  mimeType: string
+  modifiedAt: string
+}
+
 export interface Template {
   id: string
   name: string

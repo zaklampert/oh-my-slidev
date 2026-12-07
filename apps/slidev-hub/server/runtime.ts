@@ -10,7 +10,7 @@ import { getProjectLogPath, logHub, logProject } from './logs.js'
 import type { RegistryController } from './registry.js'
 import type { HubState } from './state.js'
 import type { ActiveRuntime, ProjectRuntimeView, ProjectView } from './types.js'
-import { packageRoot, publicBaseUrl, runtimeRoot, slidevHubEditorAddonRoot, timestamp } from './config.js'
+import { packageRoot, publicBaseUrl, runtimeRoot, slidevAddonAgentRoot, slidevHubEditorAddonRoot, timestamp } from './config.js'
 import YAML from 'yaml'
 
 const require = createRequire(import.meta.url)
@@ -212,7 +212,7 @@ async function ensureRuntimeWorkspace(project: ProjectView | ActiveRuntime['proj
     private: true,
     type: 'module',
     slidev: {
-      addons: [...new Set([...projectAddons, slidevHubEditorAddonRoot])],
+      addons: [...new Set([...projectAddons, slidevHubEditorAddonRoot, slidevAddonAgentRoot])],
     },
   }
   await writeFile(resolve(wrapperDir, 'package.json'), `${JSON.stringify(wrapperPackageJson, null, 2)}\n`)

@@ -22,6 +22,25 @@ interface AgentFileChangeView {
   createdAt: string
 }
 
+interface AgentRunEventView {
+  id: string
+  type: 'run.started' | 'message.delta' | 'message.completed' | 'tool.started' | 'tool.completed' | 'file.changed' | 'run.completed' | 'run.failed'
+  timestamp: string
+  runId: string
+  payload?: Record<string, unknown>
+}
+
+interface ToolExecutionView {
+  id: string
+  runId: string
+  toolName: string
+  status: 'running' | 'completed' | 'failed'
+  startedAt: string
+  completedAt?: string
+  args?: string
+  excerpt?: string
+}
+
 const { currentSlideNo, currentSlideRoute } = useNav()
 const { info } = useDynamicSlideInfo(currentSlideNo)
 
@@ -36,6 +55,8 @@ const messages = ref<AgentMessageView[]>([])
 const changes = ref<AgentFileChangeView[]>([])
 const activity = ref<string[]>([])
 const streamingText = ref('')
+const toolExecutions = ref<ToolExecutionView[]>([])
+const processedEventIds = new Set<string>()
 
 let authPromptTriggered = false
 let agentEvents: EventSource | null = null
@@ -59,6 +80,116 @@ function trimSelection(value: string) {
 
 function pushActivity(label: string) {
   activity.value = [`${formatTimestamp(new Date().toISOString())} ${label}`, ...activity.value].slice(0, 12)
+}
+
+function formatJsonPreview(value: unknown) {
+  if (value == null)
+    return ''
+
+  try {
+    const text = JSON.stringify(value)
+    return text.length > 280 ? `${text.slice(0, 280)}…` : text
+  }
+  catch {
+    return String(value)
+  }
+}
+
+function upsertToolExecution(next: ToolExecutionView) {
+  const existingIndex = toolExecutions.value.findIndex(entry => entry.id === next.id)
+  if (existingIndex >= 0) {
+    toolExecutions.value[existingIndex] = {
+      ...toolExecutions.value[existingIndex],
+      ...next,
+    }
+    return
+  }
+
+  toolExecutions.value = [next, ...toolExecutions.value].slice(0, 20)
+}
+
+function handleAgentEvent(raw: MessageEvent) {
+  const event = JSON.parse(raw.data) as AgentRunEventView
+  if (processedEventIds.has(event.id))
+    return
+  processedEventIds.add(event.id)
+
+  if (event.type === 'run.started') {
+    running.value = true
+    streamingText.value = ''
+    pushActivity('Agent started a run.')
+    return
+  }
+
+  if (event.type === 'message.delta') {
+    const delta = typeof event.payload?.delta === 'string' ? event.payload.delta : ''
+    if (delta)
+      streamingText.value += delta
+    return
+  }
+
+  if (event.type === 'message.completed') {
+    const text = typeof event.payload?.text === 'string' ? event.payload.text : ''
+    if (text)
+      streamingText.value = text
+    void refreshAgentState()
+    return
+  }
+
+  if (event.type === 'tool.started') {
+    const toolName = typeof event.payload?.toolName === 'string' ? event.payload.toolName : 'tool'
+    const args = formatJsonPreview(event.payload?.args)
+    upsertToolExecution({
+      id: `${event.runId}:${toolName}:${event.timestamp}:start`,
+      runId: event.runId,
+      toolName,
+      status: 'running',
+      startedAt: event.timestamp,
+      args,
+    })
+    pushActivity(`Started ${toolName}.`)
+    return
+  }
+
+  if (event.type === 'tool.completed') {
+    const toolName = typeof event.payload?.toolName === 'string' ? event.payload.toolName : 'tool'
+    const isError = Boolean(event.payload?.isError)
+    const excerpt = typeof event.payload?.excerpt === 'string' ? event.payload.excerpt : ''
+    const runningEntry = toolExecutions.value.find(entry => entry.runId === event.runId && entry.toolName === toolName && entry.status === 'running')
+    upsertToolExecution({
+      id: runningEntry?.id || `${event.runId}:${toolName}:${event.timestamp}:end`,
+      runId: event.runId,
+      toolName,
+      status: isError ? 'failed' : 'completed',
+      startedAt: runningEntry?.startedAt || event.timestamp,
+      completedAt: event.timestamp,
+      args: runningEntry?.args,
+      excerpt,
+    })
+    pushActivity(`${isError ? 'Failed' : 'Completed'} ${toolName}.`)
+    return
+  }
+
+  if (event.type === 'file.changed') {
+    const path = typeof event.payload?.path === 'string' ? event.payload.path : 'a file'
+    const action = typeof event.payload?.action === 'string' ? event.payload.action : ''
+    pushActivity(`Changed ${path}${action ? ` (${action})` : ''}.`)
+    void refreshAgentState()
+    return
+  }
+
+  if (event.type === 'run.completed') {
+    running.value = false
+    pushActivity('Agent run completed.')
+    void refreshAgentState()
+    return
+  }
+
+  if (event.type === 'run.failed') {
+    running.value = false
+    pushActivity('Agent run failed.')
+    void refreshAgentState()
+  }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -112,42 +243,14 @@ function connectEventStream() {
   const source = new EventSource(`/api/agent/projects/${projectId.value}/events`)
   agentEvents = source
 
-  source.addEventListener('run.started', () => {
-    running.value = true
-    streamingText.value = ''
-    pushActivity('Agent started a run.')
-  })
-
-  source.addEventListener('message.delta', (event) => {
-    const payload = JSON.parse((event as MessageEvent).data) as { payload?: { delta?: string } }
-    if (payload.payload?.delta)
-      streamingText.value += payload.payload.delta
-  })
-
-  source.addEventListener('message.completed', (event) => {
-    const payload = JSON.parse((event as MessageEvent).data) as { payload?: { text?: string } }
-    if (payload.payload?.text)
-      streamingText.value = payload.payload.text
-    void refreshAgentState()
-  })
-
-  source.addEventListener('file.changed', (event) => {
-    const payload = JSON.parse((event as MessageEvent).data) as { payload?: { path?: string, action?: string } }
-    pushActivity(`Changed ${payload.payload?.path || 'a file'}${payload.payload?.action ? ` (${payload.payload.action})` : ''}.`)
-    void refreshAgentState()
-  })
-
-  source.addEventListener('run.completed', () => {
-    running.value = false
-    pushActivity('Agent run completed.')
-    void refreshAgentState()
-  })
-
-  source.addEventListener('run.failed', () => {
-    running.value = false
-    pushActivity('Agent run failed.')
-    void refreshAgentState()
-  })
+  source.addEventListener('run.started', event => handleAgentEvent(event as MessageEvent))
+  source.addEventListener('message.delta', event => handleAgentEvent(event as MessageEvent))
+  source.addEventListener('message.completed', event => handleAgentEvent(event as MessageEvent))
+  source.addEventListener('tool.started', event => handleAgentEvent(event as MessageEvent))
+  source.addEventListener('tool.completed', event => handleAgentEvent(event as MessageEvent))
+  source.addEventListener('file.changed', event => handleAgentEvent(event as MessageEvent))
+  source.addEventListener('run.completed', event => handleAgentEvent(event as MessageEvent))
+  source.addEventListener('run.failed', event => handleAgentEvent(event as MessageEvent))
 
   source.onerror = () => {
     pushActivity('Agent event stream disconnected.')
@@ -335,6 +438,37 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="grid gap-3 border-t border-white/10 bg-black/10 px-4 py-3">
+              <section class="grid gap-2">
+                <div class="text-[11px] uppercase tracking-wide text-gray-400">
+                  Tool calls
+                </div>
+                <div
+                  v-for="tool in toolExecutions"
+                  :key="tool.id"
+                  class="rounded border p-2"
+                  :class="tool.status === 'failed'
+                    ? 'border-red-500/20 bg-red-500/8'
+                    : tool.status === 'completed'
+                      ? 'border-cyan-500/20 bg-cyan-500/8'
+                      : 'border-white/10 bg-white/4'"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-medium">{{ tool.toolName }}</span>
+                    <span class="text-[11px] text-gray-500">
+                      {{ formatTimestamp(tool.completedAt || tool.startedAt) }}
+                    </span>
+                  </div>
+                  <div class="mt-1 text-[11px] uppercase tracking-wide" :class="tool.status === 'failed' ? 'text-red-300' : tool.status === 'completed' ? 'text-cyan-300' : 'text-gray-400'">
+                    {{ tool.status }}
+                  </div>
+                  <pre v-if="tool.args" class="m-0 mt-2 whitespace-pre-wrap break-words font-sans text-[11px] leading-4 text-gray-400">{{ tool.args }}</pre>
+                  <pre v-if="tool.excerpt" class="m-0 mt-2 whitespace-pre-wrap break-words font-sans text-[11px] leading-4 text-gray-300">{{ tool.excerpt }}</pre>
+                </div>
+                <div v-if="!toolExecutions.length" class="text-xs text-gray-500">
+                  No tool calls yet.
+                </div>
+              </section>
+
               <section class="grid gap-2">
                 <div class="text-[11px] uppercase tracking-wide text-gray-400">
                   Recent changes

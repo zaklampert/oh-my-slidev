@@ -1,6 +1,6 @@
 import type { AgentFileChange, AgentMessage, AgentProject, AgentProjectView, AgentRunEvent, AgentThread } from '@myslides/slidev-agent-shared-types'
 import { getModel } from '@mariozechner/pi-ai'
-import { AuthStorage, createAgentSession, createCodingTools, DefaultResourceLoader, ModelRegistry, SessionManager } from '@mariozechner/pi-coding-agent'
+import { AuthStorage, createAgentSession, createCodingTools, DefaultResourceLoader, ModelRegistry, SessionManager, type ToolDefinition } from '@mariozechner/pi-coding-agent'
 import type { ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
@@ -31,6 +31,9 @@ const TRACKED_FILE_EXTENSIONS = new Set([
   '.yaml',
   '.yml',
 ])
+
+const DEFAULT_PROVIDER = 'zai'
+const DEFAULT_MODEL = 'glm-4.7'
 
 async function collectProjectFiles(rootDir: string, currentDir = rootDir, files = new Map<string, string>()) {
   const entries = await readdir(currentDir, { withFileTypes: true })
@@ -88,6 +91,100 @@ function detectDefaultSlotViolations(content: string) {
 
 function asErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : 'Unknown error.'
+}
+
+function getProviderEnvKey(provider: string) {
+  return `${provider.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
+}
+
+function getToolResultText(result: unknown) {
+  if (!result || typeof result !== 'object' || !('content' in result) || !Array.isArray(result.content))
+    return ''
+
+  return result.content
+    .filter((block): block is { type: string, text?: string } => typeof block === 'object' && block !== null && 'type' in block)
+    .filter(block => block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+    .trim()
+}
+
+function detectMimeType(filePath: string) {
+  const extension = extname(filePath).toLowerCase()
+  if (extension === '.pdf')
+    return 'application/pdf'
+  if (extension === '.png')
+    return 'image/png'
+  if (extension === '.jpg' || extension === '.jpeg')
+    return 'image/jpeg'
+  throw new Error(`Unsupported file type for layout parsing: ${filePath}`)
+}
+
+async function encodeFileAsDataUrl(filePath: string) {
+  const mimeType = detectMimeType(filePath)
+  const data = await readFile(filePath)
+  return `data:${mimeType};base64,${data.toString('base64')}`
+}
+
+async function callZaiLayoutParsing(input: {
+  file: string
+  requestId: string
+  startPageId?: number
+  endPageId?: number
+  needLayoutVisualization?: boolean
+  returnCropImages?: boolean
+}) {
+  const apiKey = process.env.ZAI_API_KEY?.trim()
+  if (!apiKey)
+    throw new Error('ZAI_API_KEY is required for extract_pdf.')
+
+  const response = await fetch('https://api.z.ai/api/paas/v4/layout_parsing', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'glm-ocr',
+      file: input.file,
+      request_id: input.requestId,
+      start_page_id: input.startPageId,
+      end_page_id: input.endPageId,
+      need_layout_visualization: input.needLayoutVisualization,
+      return_crop_images: input.returnCropImages,
+    }),
+  })
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => '')
+    throw new Error(`Z.AI layout_parsing failed (${response.status}): ${text || response.statusText}`)
+  }
+
+  return await response.json() as {
+    id: string
+    created: number
+    model: string
+    md_results?: string
+    layout_details?: Array<Array<{
+      index: number
+      label: string
+      bbox_2d?: number[]
+      content?: string
+      height?: number
+      width?: number
+    }>>
+    layout_visualization?: string[]
+    data_info?: {
+      num_pages?: number
+      pages?: Array<{ width: number, height: number }>
+    }
+    usage?: {
+      prompt_tokens?: number
+      completion_tokens?: number
+      total_tokens?: number
+    }
+    request_id?: string
+  }
 }
 
 function createSseEvent(event: AgentRunEvent) {
@@ -161,9 +258,106 @@ function buildRuntimeSystemPrompt(project: AttachedProjectRef) {
   ].join('\n')
 }
 
+function createExtractPdfTool(project: AttachedProjectRef): ToolDefinition {
+  const parameters = {
+    type: 'object',
+    properties: {
+      filePath: {
+        type: 'string',
+        description: 'Path to a PDF, PNG, JPG, or JPEG file inside the attached project.',
+      },
+      startPageId: {
+        type: 'integer',
+        minimum: 1,
+        description: 'Optional start page when parsing a PDF.',
+      },
+      endPageId: {
+        type: 'integer',
+        minimum: 1,
+        description: 'Optional end page when parsing a PDF.',
+      },
+      needLayoutVisualization: {
+        type: 'boolean',
+        description: 'Whether to include layout visualization URLs in the result.',
+      },
+      returnCropImages: {
+        type: 'boolean',
+        description: 'Whether to include crop image data in the result when supported.',
+      },
+    },
+    required: ['filePath'],
+    additionalProperties: false,
+  } as never
+
+  return {
+    name: 'extract_pdf',
+    label: 'Extract PDF',
+    description: 'Parse a PDF or image with Z.AI layout_parsing using glm-ocr and return the extracted markdown plus layout metadata.',
+    promptSnippet: 'extract_pdf(filePath, startPageId?, endPageId?) extracts markdown and layout metadata from a PDF or image with glm-ocr.',
+    parameters,
+    execute: async (_toolCallId, params) => {
+      const input = params as {
+        filePath: string
+        startPageId?: number
+        endPageId?: number
+        needLayoutVisualization?: boolean
+        returnCropImages?: boolean
+      }
+
+      const requestedPath = input.filePath.trim()
+      const resolvedPath = resolve(project.rootDir, requestedPath)
+      if (!withinRoot(project.rootDir, resolvedPath))
+        throw new Error(`File path must stay within the attached project root: ${requestedPath}`)
+      if (!existsSync(resolvedPath))
+        throw new Error(`File not found: ${requestedPath}`)
+
+      const file = await encodeFileAsDataUrl(resolvedPath)
+      const response = await callZaiLayoutParsing({
+        file,
+        requestId: `slidev-hub-${randomUUID()}`,
+        startPageId: input.startPageId,
+        endPageId: input.endPageId,
+        needLayoutVisualization: input.needLayoutVisualization,
+        returnCropImages: input.returnCropImages,
+      })
+
+      const relativePath = relative(project.rootDir, resolvedPath) || basename(resolvedPath)
+      const pageCount = response.data_info?.num_pages
+      const extractedMarkdown = response.md_results?.trim() || 'No markdown result returned.'
+      const layoutElementCount = response.layout_details?.reduce((count, page) => count + page.length, 0) ?? 0
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: [
+              `Layout parsing completed for ${relativePath}.`,
+              pageCount != null ? `Pages: ${pageCount}` : '',
+              `Layout elements: ${layoutElementCount}`,
+              '',
+              extractedMarkdown,
+            ].filter(Boolean).join('\n'),
+          },
+        ],
+        details: {
+          filePath: relativePath,
+          pageCount,
+          layoutElementCount,
+          model: response.model,
+          requestId: response.request_id,
+          usage: response.usage,
+          layoutDetails: response.layout_details,
+          layoutVisualization: response.layout_visualization,
+          dataInfo: response.data_info,
+        },
+      }
+    },
+  }
+}
+
 async function createPiSession(projectId: string, project: AttachedProjectRef, dataRoot: string, skillsRoot: string) {
-  const provider = process.env.SLIDEV_AGENT_PROVIDER || 'zai'
-  const modelId = process.env.SLIDEV_AGENT_MODEL || 'glm-4.7'
+  const provider = process.env.SLIDEV_AGENT_PROVIDER || DEFAULT_PROVIDER
+  const modelId = process.env.SLIDEV_AGENT_MODEL || DEFAULT_MODEL
   const model = getModel(provider as never, modelId)
   if (!model)
     throw new Error(`Unable to resolve model ${provider}/${modelId}. Set SLIDEV_AGENT_PROVIDER and SLIDEV_AGENT_MODEL.`)
@@ -174,7 +368,7 @@ async function createPiSession(projectId: string, project: AttachedProjectRef, d
   await ensureDir(sessionsRoot)
 
   const authStorage = AuthStorage.create(resolve(agentDir, 'auth.json'))
-  const envApiKey = process.env[`${provider.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`]
+  const envApiKey = process.env[getProviderEnvKey(provider)]
   if (envApiKey)
     authStorage.setRuntimeApiKey(provider, envApiKey)
   const modelRegistry = new ModelRegistry(authStorage)
@@ -194,6 +388,7 @@ async function createPiSession(projectId: string, project: AttachedProjectRef, d
     modelRegistry,
     resourceLoader,
     tools: createCodingTools(project.rootDir),
+    customTools: [createExtractPdfTool(project)],
     sessionManager: SessionManager.continueRecent(project.rootDir, sessionsRoot),
   })
 }
@@ -202,6 +397,13 @@ export function createSlidevAgentRuntime(config: AgentRuntimeConfig): SlidevAgen
   const listeners = new Map<string, Set<ServerResponse>>()
   const activeRuns = new Map<string, Promise<void>>()
   const stateMutations = new Map<string, Promise<void>>()
+
+  function log(projectId: string, message: string) {
+    try {
+      void config.onLog?.(projectId, message)
+    }
+    catch {}
+  }
 
   async function getProjectStatePath(projectId: string) {
     const dir = resolve(config.dataRoot, 'projects')
@@ -394,6 +596,8 @@ export function createSlidevAgentRuntime(config: AgentRuntimeConfig): SlidevAgen
       let assistantText = ''
       let piEnabled = true
 
+      log(projectId, `agent run started (runId=${runId}, intent=${input.intent || 'unspecified'})`)
+
       try {
         const { session } = await createPiSession(projectId, projectRef, config.dataRoot, config.skillsRoot)
         const unsubscribe = session.subscribe((event) => {
@@ -425,6 +629,7 @@ export function createSlidevAgentRuntime(config: AgentRuntimeConfig): SlidevAgen
             }
 
             if (event.type === 'tool_execution_start') {
+              log(projectId, `tool started: ${event.toolName}${event.args ? ` args=${JSON.stringify(event.args)}` : ''}`)
               void appendEvent(projectId, {
                 id: `event-${randomUUID()}`,
                 projectId,
@@ -439,6 +644,9 @@ export function createSlidevAgentRuntime(config: AgentRuntimeConfig): SlidevAgen
             }
 
             if (event.type === 'tool_execution_end') {
+              const resultText = getToolResultText(event.result)
+              const excerpt = resultText ? resultText.slice(0, 1000) : ''
+              log(projectId, `tool completed: ${event.toolName} error=${event.isError}${excerpt ? ` result=${JSON.stringify(excerpt)}` : ''}`)
               void appendEvent(projectId, {
                 id: `event-${randomUUID()}`,
                 projectId,
@@ -449,12 +657,14 @@ export function createSlidevAgentRuntime(config: AgentRuntimeConfig): SlidevAgen
                 payload: {
                   toolName: event.toolName,
                   isError: event.isError,
+                  excerpt,
                 },
-              }, { persist: false })
+              }, { persist: !event.isError })
             }
           }
           catch (error) {
             console.error(`[slidev-agent-runtime] failed to process Pi event for ${projectId}: ${asErrorMessage(error)}`)
+            log(projectId, `failed to process Pi event: ${asErrorMessage(error)}`)
           }
         })
 
@@ -463,6 +673,7 @@ export function createSlidevAgentRuntime(config: AgentRuntimeConfig): SlidevAgen
       }
       catch (error) {
         piEnabled = false
+        log(projectId, `agent runtime error: ${asErrorMessage(error)}`)
         assistantText = [
           'Pi is not configured for live execution yet.',
           asErrorMessage(error),
@@ -527,6 +738,7 @@ export function createSlidevAgentRuntime(config: AgentRuntimeConfig): SlidevAgen
       }
 
       if (validationWarnings.length) {
+        log(projectId, `validation warnings: ${validationWarnings.join(' | ')}`)
         assistantText = [
           assistantText,
           '',
@@ -596,6 +808,8 @@ export function createSlidevAgentRuntime(config: AgentRuntimeConfig): SlidevAgen
           validationWarnings,
         },
       })
+
+      log(projectId, `agent run finished (runId=${runId}, piEnabled=${piEnabled}, warnings=${validationWarnings.length}, changes=${changedFiles.length})`)
 
       await config.onProjectTouched?.(projectId)
     })()

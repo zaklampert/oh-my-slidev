@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
 import type { Connect } from 'vite'
 import type { HubAgentController, SendMessageInput } from './agent.js'
 import { publicBaseUrl } from './config.js'
+import { deleteProjectUpload, getUploadsAvailability, listProjectFiles, saveProjectUpload } from './files.js'
 import { getProjectLogPath, hubLogPath, logHub, readLogTail } from './logs.js'
 import type { RegistryController } from './registry.js'
 import type { RuntimeController } from './runtime.js'
@@ -34,6 +36,18 @@ function readBody(request: IncomingMessage) {
     request.on('end', () => resolveBody(Buffer.concat(parts).toString('utf8')))
     request.on('error', rejectBody)
   })
+}
+
+async function readFormData(request: IncomingMessage) {
+  const body = Readable.toWeb(request) as ReadableStream<Uint8Array>
+  const init = {
+    method: request.method || 'POST',
+    headers: request.headers as HeadersInit,
+    body,
+    duplex: 'half',
+  } as RequestInit & { duplex: 'half' }
+  const webRequest = new Request('http://localhost', init)
+  return await webRequest.formData()
 }
 
 function getExternalBaseUrl(request: IncomingMessage) {
@@ -246,6 +260,44 @@ export function createApiMiddleware(
       sendJson(response, 200, {
         path: getProjectLogPath(project.id),
         lines: await readLogTail(getProjectLogPath(project.id), Number(url.searchParams.get('lines') || '200')),
+      })
+      return true
+    }
+
+    const filesMatch = pathname.match(/^\/api\/projects\/([^/]+)\/files$/)
+    if (request.method === 'GET' && filesMatch) {
+      const project = await registry.findProject(filesMatch[1])
+      sendJson(response, 200, {
+        files: await listProjectFiles(project),
+        uploads: await getUploadsAvailability(project),
+      })
+      return true
+    }
+
+    const uploadMatch = pathname.match(/^\/api\/projects\/([^/]+)\/files\/upload$/)
+    if (request.method === 'POST' && uploadMatch) {
+      const project = await registry.findProject(uploadMatch[1])
+      const formData = await readFormData(request)
+      const upload = formData.get('file')
+      if (!(upload instanceof File))
+        throw new Error('Upload file is required')
+      const file = await saveProjectUpload(project, upload)
+      await registry.updateProjectTimestamp(project.id)
+      sendJson(response, 200, {
+        file,
+        uploads: await getUploadsAvailability(project),
+      })
+      return true
+    }
+
+    const deleteFileMatch = pathname.match(/^\/api\/projects\/([^/]+)\/files\/([^/]+)$/)
+    if (request.method === 'DELETE' && deleteFileMatch) {
+      const project = await registry.findProject(deleteFileMatch[1])
+      await deleteProjectUpload(project, decodeURIComponent(deleteFileMatch[2]))
+      await registry.updateProjectTimestamp(project.id)
+      sendJson(response, 200, {
+        ok: true,
+        uploads: await getUploadsAvailability(project),
       })
       return true
     }

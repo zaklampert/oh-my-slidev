@@ -1,5 +1,7 @@
 # Slidev Addon Agent
 
-This package is the future home of the presenter-sidebar addon for the Slidev agent.
+This package owns the presenter-sidebar addon for the deck agent.
 
-In the current implementation, the Hub backend hosts the reusable agent runtime in-process and exposes `/api/agent/*` endpoints that this addon can target.
+It is intentionally separate from the in-deck editor addon so manual editing and agent-driven editing can evolve independently.
+
+The Hub backend hosts the reusable agent runtime in-process and exposes `/api/agent/*` endpoints that this addon targets from presenter mode.
